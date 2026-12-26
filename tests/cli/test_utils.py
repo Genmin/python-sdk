@@ -1,12 +1,24 @@
+import importlib.metadata
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from mcp.cli import cli
 from mcp.cli.cli import _build_uv_command, _get_npx_command, _parse_file_path  # type: ignore[reportPrivateUsage]
+
+
+def _set_mcp_version(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+    real_version = importlib.metadata.version
+
+    def fake_version(distribution_name: str) -> str:
+        return version if distribution_name == "mcp" else real_version(distribution_name)
+
+    monkeypatch.setattr(importlib.metadata, "version", fake_version)
 
 
 @pytest.mark.parametrize(
@@ -19,7 +31,7 @@ from mcp.cli.cli import _build_uv_command, _get_npx_command, _parse_file_path  #
 def test_parse_file_path_accepts_valid_specs(tmp_path: Path, spec: str, expected_obj: str | None):
     """Should accept valid file specs."""
     file = tmp_path / spec.split(":")[0]
-    file.write_text("x = 1")
+    file.write_text("x = 1", encoding="utf-8")
     path, obj = _parse_file_path(f"{file}:{expected_obj}" if ":" in spec else str(file))
     assert path == file.resolve()
     assert obj == expected_obj
@@ -39,14 +51,23 @@ def test_parse_file_exit_on_dir(tmp_path: Path):
         _parse_file_path(str(dir_path))
 
 
-def test_build_uv_command_minimal():
-    """Should emit core command when no extras specified."""
+def test_build_uv_command_pins_the_running_mcp_version(monkeypatch: pytest.MonkeyPatch):
+    """The spawned environment installs the same SDK version that is running, not the latest stable."""
+    _set_mcp_version(monkeypatch, "1.2.3")
+    cmd = _build_uv_command("foo.py")
+    assert cmd == ["uv", "run", "--with", "mcp==1.2.3", "mcp", "run", "foo.py"]
+
+
+def test_build_uv_command_leaves_source_builds_unpinned(monkeypatch: pytest.MonkeyPatch):
+    """Source-build versions are not on PyPI, so the requirement stays unpinned."""
+    _set_mcp_version(monkeypatch, "2.0.0a2.dev3+g0123abc")
     cmd = _build_uv_command("foo.py")
     assert cmd == ["uv", "run", "--with", "mcp", "mcp", "run", "foo.py"]
 
 
-def test_build_uv_command_adds_editable_and_packages():
+def test_build_uv_command_adds_editable_and_packages(monkeypatch: pytest.MonkeyPatch):
     """Should include --with-editable and every --with pkg in correct order."""
+    _set_mcp_version(monkeypatch, "1.2.3")
     test_path = Path("/pkg")
     cmd = _build_uv_command(
         "foo.py",
@@ -57,7 +78,7 @@ def test_build_uv_command_adds_editable_and_packages():
         "uv",
         "run",
         "--with",
-        "mcp",
+        "mcp==1.2.3",
         "--with-editable",
         str(test_path),  # Use str() to match what the function does
         "--with",
@@ -84,7 +105,7 @@ def test_get_npx_windows(monkeypatch: pytest.MonkeyPatch):
         return f"C:\\node\\{cmd}" if cmd in candidates else None
 
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(cli.shutil, "which", fake_which)
+    monkeypatch.setattr(shutil, "which", fake_which)
     assert _get_npx_command() == "C:\\node\\npx.cmd"
 
 
@@ -95,7 +116,7 @@ def test_get_npx_returns_none_when_npx_missing(monkeypatch: pytest.MonkeyPatch):
     def no_npx(_cmd: str) -> str | None:
         return None
 
-    monkeypatch.setattr(cli.shutil, "which", no_npx)
+    monkeypatch.setattr(shutil, "which", no_npx)
     assert _get_npx_command() is None
 
 
@@ -113,7 +134,7 @@ def test_dev_uses_arg_list_without_shell_on_windows(monkeypatch: pytest.MonkeyPa
         return server_path, None
 
     def fake_import_server(_file: Path, _server_object: str | None) -> object:
-        return object()
+        return SimpleNamespace(dependencies=[])
 
     def fake_get_npx_command() -> str:
         return "C:\\node\\npx.cmd"
@@ -122,7 +143,7 @@ def test_dev_uses_arg_list_without_shell_on_windows(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(cli, "_parse_file_path", fake_parse_file_path)
     monkeypatch.setattr(cli, "_import_server", fake_import_server)
     monkeypatch.setattr(cli, "_get_npx_command", fake_get_npx_command)
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(SystemExit) as exc_info:
         cli.dev(str(server_path))
@@ -154,7 +175,7 @@ def test_dev_adds_server_dependencies(monkeypatch: pytest.MonkeyPatch, tmp_path:
     monkeypatch.setattr(cli, "_parse_file_path", fake_parse_file_path)
     monkeypatch.setattr(cli, "_import_server", fake_import_server)
     monkeypatch.setattr(cli, "_get_npx_command", lambda: "npx")
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(SystemExit) as exc_info:
         cli.dev(str(server_path), with_packages=["direct-extra"])
@@ -173,7 +194,7 @@ def test_dev_exits_when_npx_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         return server_path, None
 
     def fake_import_server(_file: Path, _server_object: str | None) -> object:
-        return object()
+        return SimpleNamespace(dependencies=[])
 
     monkeypatch.setattr(cli, "_parse_file_path", fake_parse_file_path)
     monkeypatch.setattr(cli, "_import_server", fake_import_server)
@@ -196,12 +217,12 @@ def test_dev_exits_with_process_returncode(monkeypatch: pytest.MonkeyPatch, tmp_
         return server_path, None
 
     def fake_import_server(_file: Path, _server_object: str | None) -> object:
-        return object()
+        return SimpleNamespace(dependencies=[])
 
     monkeypatch.setattr(cli, "_parse_file_path", fake_parse_file_path)
     monkeypatch.setattr(cli, "_import_server", fake_import_server)
     monkeypatch.setattr(cli, "_get_npx_command", lambda: "npx")
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(SystemExit) as exc_info:
         cli.dev(str(server_path))
@@ -220,12 +241,12 @@ def test_dev_exits_when_subprocess_cannot_find_npx(monkeypatch: pytest.MonkeyPat
         return server_path, None
 
     def fake_import_server(_file: Path, _server_object: str | None) -> object:
-        return object()
+        return SimpleNamespace(dependencies=[])
 
     monkeypatch.setattr(cli, "_parse_file_path", fake_parse_file_path)
     monkeypatch.setattr(cli, "_import_server", fake_import_server)
     monkeypatch.setattr(cli, "_get_npx_command", lambda: "npx")
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
     with pytest.raises(SystemExit) as exc_info:
         cli.dev(str(server_path))
